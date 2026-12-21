@@ -14,10 +14,11 @@
   <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-b7410e.svg">
 </p>
 
-You just plugged in a Raspberry Pi, flashed an ESP32 or set up a smart plug, and now you need its IP address.
-whosonlan lists every device on your network in about 3 seconds: IP (as handed out by DHCP), hostname, MAC,
-vendor and web interface. Then you can select any device you don't recognise and press **Tab**. whosonlan
-checks its open ports, reads what each service says about itself, and suggests what the device probably is.
+whosonlan scans your local network and shows every connected device in about 3 seconds: IP address,
+hostname, MAC address, manufacturer and web interface. Use it to get a quick picture of what's on your LAN,
+find the address of a device, or spot one you don't recognise. Select any device and press **Tab** to look
+closer: whosonlan checks its open ports, reads what each service reports about itself, and suggests what
+the device probably is.
 
 <p align="center">
   <img src="assets/screenshot-interactive.svg" alt="whosonlan interactive view: device table with a Shanghai High-Flying device selected, its open ports, a web login banner and a Solarman data logger identification">
