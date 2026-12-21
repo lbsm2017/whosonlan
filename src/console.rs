@@ -1,75 +1,20 @@
-//! Windows console helpers: VT colour output, "started by double-click" detection, and a raw
-//! keyboard mode for the interactive view.
-#![allow(unsafe_code)]
+//! Terminal handling: colour support, window size, and a raw keyboard mode with the alternate
+//! screen for the interactive view.
+//!
+//! Each platform provides `enable_vt()`, `owns_console()`, `window_size()` and `RawMode`
+//! (`enter()`, `read_key(timeout)`, restoring the terminal on drop).
 
 use std::io::{self, Write};
-use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Console::{
-    CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_EXTENDED_FLAGS, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-    ENABLE_WINDOW_INPUT, FlushConsoleInputBuffer, GetConsoleMode, GetConsoleProcessList,
-    GetConsoleScreenBufferInfo, GetStdHandle, INPUT_RECORD, KEY_EVENT, LEFT_CTRL_PRESSED, RIGHT_CTRL_PRESSED,
-    ReadConsoleInputW, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-    SetConsoleMode, WINDOW_BUFFER_SIZE_EVENT,
-};
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{RawMode, enable_vt, owns_console, window_size};
 
-/// Enables VT escape processing on stdout and stderr. Returns true if stdout supports it.
-pub fn enable_vt() -> bool {
-    let out = enable_on(STD_OUTPUT_HANDLE);
-    let _ = enable_on(STD_ERROR_HANDLE);
-    out
-}
-
-fn std_handle(which: STD_HANDLE) -> Option<HANDLE> {
-    // SAFETY: GetStdHandle has no preconditions.
-    let h = unsafe { GetStdHandle(which) };
-    (!h.is_null() && h as isize != -1).then_some(h)
-}
-
-fn get_mode(h: HANDLE) -> Option<CONSOLE_MODE> {
-    let mut mode = 0;
-    // SAFETY: valid out-pointer; fails cleanly (returns 0) for non-console handles.
-    (unsafe { GetConsoleMode(h, &raw mut mode) } != 0).then_some(mode)
-}
-
-fn set_mode(h: HANDLE, mode: CONSOLE_MODE) -> bool {
-    // SAFETY: plain value call; fails cleanly for non-console handles.
-    unsafe { SetConsoleMode(h, mode) != 0 }
-}
-
-fn enable_on(which: STD_HANDLE) -> bool {
-    let Some(h) = std_handle(which) else { return false };
-    let Some(mode) = get_mode(h) else { return false };
-    mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0 || set_mode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)
-}
-
-/// True when this process is the only one attached to its console, i.e. Explorer created the
-/// console for us (double-click) and it will vanish as soon as we exit.
-pub fn owns_console() -> bool {
-    let mut pids = [0u32; 4];
-    // SAFETY: `pids` is a writable buffer of the stated length.
-    let n = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 4) };
-    n == 1
-}
-
-/// Visible window size in (columns, rows).
-pub fn window_size() -> (usize, usize) {
-    let fallback = (100, 30);
-    let Some(h) = std_handle(STD_OUTPUT_HANDLE) else { return fallback };
-    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
-    // SAFETY: valid out-pointer to a properly sized struct.
-    if unsafe { GetConsoleScreenBufferInfo(h, &raw mut info) } == 0 {
-        return fallback;
-    }
-    let w = i32::from(info.srWindow.Right) - i32::from(info.srWindow.Left) + 1;
-    let h = i32::from(info.srWindow.Bottom) - i32::from(info.srWindow.Top) + 1;
-    match (usize::try_from(w), usize::try_from(h)) {
-        (Ok(w), Ok(h)) if w >= 20 && h >= 8 => (w, h),
-        _ => fallback,
-    }
-}
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::{RawMode, enable_vt, owns_console, window_size};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
@@ -87,101 +32,117 @@ pub enum Key {
     Resize,
 }
 
-/// Raw keyboard + alternate screen. Restores everything on drop.
-#[derive(Debug)]
-pub struct RawMode {
-    input: HANDLE,
-    old_input: CONSOLE_MODE,
+/// Alternate screen, hidden cursor, no auto-wrap (long lines are clipped instead of breaking the
+/// layout), cleared.
+fn enter_screen() {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J");
+    let _ = out.flush();
 }
 
-impl RawMode {
-    /// Switches to key-event input (no line editing, no echo, Ctrl+C delivered as a key, quick-edit
-    /// selection off so a stray click cannot freeze the UI) and to the alternate screen.
-    pub fn enter() -> Option<Self> {
-        let input = std_handle(STD_INPUT_HANDLE)?;
-        let old_input = get_mode(input)?;
-        if !set_mode(input, ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS) {
-            return None;
-        }
-        // SAFETY: valid console input handle.
-        unsafe { FlushConsoleInputBuffer(input) };
-        let mut out = io::stdout().lock();
-        // alt screen, hide cursor, no auto-wrap (long lines are clipped instead of breaking layout)
-        let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J");
-        let _ = out.flush();
-        Some(Self { input, old_input })
-    }
+/// Undoes `enter_screen`.
+fn leave_screen() {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l");
+    let _ = out.flush();
+}
 
-    /// Waits up to `timeout` for a key or resize event.
-    pub fn read_key(&self, timeout: Duration) -> Option<Key> {
-        let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-        // SAFETY: valid console input handle; the wait does not touch memory we own.
-        if unsafe { WaitForSingleObject(self.input, ms) } != WAIT_OBJECT_0 {
-            return None;
-        }
-        let mut rec = INPUT_RECORD::default();
-        let mut n = 0u32;
-        // SAFETY: one writable INPUT_RECORD and a valid count out-pointer.
-        if unsafe { ReadConsoleInputW(self.input, &raw mut rec, 1, &raw mut n) } == 0 || n != 1 {
-            return None;
-        }
-        match u32::from(rec.EventType) {
-            WINDOW_BUFFER_SIZE_EVENT => Some(Key::Resize),
-            KEY_EVENT => {
-                // SAFETY: EventType says the union holds a KEY_EVENT_RECORD.
-                let k = unsafe { rec.Event.KeyEvent };
-                if k.bKeyDown == 0 {
-                    return None;
-                }
-                // SAFETY: every u16 is a valid value of the UnicodeChar member.
-                let ch = unsafe { k.uChar.UnicodeChar };
-                map_key(k.wVirtualKeyCode, ch, k.dwControlKeyState)
+/// Decodes the first key in bytes read from a terminal (VT/xterm sequences, UTF-8 text).
+///
+/// Returns `None` when the bytes may be the start of a longer sequence (wait for more input),
+/// otherwise the number of bytes consumed and the key, if they formed one we use. A lone ESC is
+/// ambiguous (Esc key, or the start of a sequence); the caller decides after a short wait.
+#[cfg(any(unix, test))]
+fn parse_key(buf: &[u8]) -> Option<(usize, Option<Key>)> {
+    /// Longest escape sequence we wait for before discarding it as garbage.
+    const MAX_SEQ: usize = 16;
+    let first = *buf.first()?;
+    match first {
+        0x1b => match buf.get(1) {
+            None => None,
+            Some(b'[') => {
+                // CSI: parameters, then one final byte in 0x40..=0x7e.
+                let Some(end) = buf.iter().skip(2).position(|b| (0x40..=0x7e).contains(b)).map(|i| i + 2) else {
+                    return (buf.len() >= MAX_SEQ).then_some((buf.len(), None));
+                };
+                let key = match buf.get(2..=end)? {
+                    b"A" => Some(Key::Up),
+                    b"B" => Some(Key::Down),
+                    b"H" | b"1~" | b"7~" => Some(Key::Home),
+                    b"F" | b"4~" | b"8~" => Some(Key::End),
+                    b"5~" => Some(Key::PageUp),
+                    b"6~" => Some(Key::PageDown),
+                    _ => None,
+                };
+                Some((end + 1, key))
             }
-            _ => None,
-        }
-    }
-}
-
-fn map_key(vk: u16, ch: u16, state: u32) -> Option<Key> {
-    let ctrl = state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0;
-    Some(match vk {
-        0x26 => Key::Up,
-        0x28 => Key::Down,
-        0x21 => Key::PageUp,
-        0x22 => Key::PageDown,
-        0x24 => Key::Home,
-        0x23 => Key::End,
-        0x09 => Key::Tab,
-        0x0D => Key::Enter,
-        0x1B => Key::Esc,
-        0x43 if ctrl => Key::CtrlC,
-        _ => match char::from_u32(u32::from(ch)) {
-            Some(c) if !c.is_control() => Key::Char(c),
-            _ => return None,
+            Some(b'O') => {
+                // SS3 (application cursor mode): one more byte.
+                let key = match buf.get(2)? {
+                    b'A' => Some(Key::Up),
+                    b'B' => Some(Key::Down),
+                    b'H' => Some(Key::Home),
+                    b'F' => Some(Key::End),
+                    _ => None,
+                };
+                Some((3, key))
+            }
+            Some(_) => Some((1, Some(Key::Esc))), // ESC followed by a separate key (Alt+key)
         },
-    })
-}
-
-impl Drop for RawMode {
-    fn drop(&mut self) {
-        let mut out = io::stdout().lock();
-        let _ = out.write_all(b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l");
-        let _ = out.flush();
-        let _ = set_mode(self.input, self.old_input);
+        0x03 => Some((1, Some(Key::CtrlC))),
+        b'\t' => Some((1, Some(Key::Tab))),
+        b'\r' | b'\n' => Some((1, Some(Key::Enter))),
+        b if b < 0x80 => Some((1, (!b.is_ascii_control()).then(|| Key::Char(char::from(b))))),
+        _ => {
+            // UTF-8: take one complete character, or wait for the rest of it.
+            let want = match first {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => return Some((1, None)), // not a valid leading byte
+            };
+            let bytes = buf.get(..want)?;
+            match std::str::from_utf8(bytes) {
+                Ok(s) => Some((want, s.chars().next().filter(|c| !c.is_control()).map(Key::Char))),
+                Err(_) => Some((1, None)),
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Console::SHIFT_PRESSED;
 
     #[test]
-    fn key_mapping() {
-        assert_eq!(map_key(0x26, 0, 0), Some(Key::Up));
-        assert_eq!(map_key(0x09, 9, 0), Some(Key::Tab));
-        assert_eq!(map_key(0x43, 3, LEFT_CTRL_PRESSED), Some(Key::CtrlC));
-        assert_eq!(map_key(0x51, u16::from(b'q'), 0), Some(Key::Char('q')));
-        assert_eq!(map_key(0x10, 0, SHIFT_PRESSED), None); // bare Shift
+    fn decodes_terminal_keys() {
+        assert_eq!(parse_key(b"\x1b[A"), Some((3, Some(Key::Up))));
+        assert_eq!(parse_key(b"\x1bOB"), Some((3, Some(Key::Down))));
+        assert_eq!(parse_key(b"\x1b[5~"), Some((4, Some(Key::PageUp))));
+        assert_eq!(parse_key(b"\x1b[1;5A"), Some((6, None)), "modified arrows are consumed, not used");
+        assert_eq!(parse_key(b"\t"), Some((1, Some(Key::Tab))));
+        assert_eq!(parse_key(b"\r"), Some((1, Some(Key::Enter))));
+        assert_eq!(parse_key(b"\x03"), Some((1, Some(Key::CtrlC))));
+        assert_eq!(parse_key(b"qx"), Some((1, Some(Key::Char('q')))));
+        assert_eq!(parse_key("é".as_bytes()), Some((2, Some(Key::Char('é')))));
+        assert_eq!(parse_key(b"\x7f"), Some((1, None)), "DEL is ignored");
+    }
+
+    #[test]
+    fn waits_for_incomplete_input() {
+        assert_eq!(parse_key(b""), None);
+        assert_eq!(parse_key(b"\x1b"), None, "lone ESC: the caller decides after a short wait");
+        assert_eq!(parse_key(b"\x1b["), None);
+        assert_eq!(parse_key(b"\x1b[12"), None);
+        assert_eq!(parse_key(b"\xc3"), None, "first byte of a two-byte character");
+        assert_eq!(parse_key(b"\x1bx"), Some((1, Some(Key::Esc))));
+    }
+
+    #[test]
+    fn hostile_input_is_bounded() {
+        let long = *b"\x1b[11111111111111";
+        assert_eq!(parse_key(&long), Some((16, None)), "an endless CSI is dropped, not buffered");
+        assert_eq!(parse_key(b"\xff\xfe"), Some((1, None)));
+        assert_eq!(parse_key(b"\xe2\x28\xa1"), Some((1, None)), "invalid UTF-8 is skipped");
     }
 }

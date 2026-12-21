@@ -412,6 +412,7 @@ impl App {
 fn investigate_device(ip: Ipv4Addr, bind: Ipv4Addr, list: &[u16], full: bool, high_flying: bool, shared: &Shared) {
     let started = Instant::now();
     let (timeout, workers) = if full { (FULL_TIMEOUT, FULL_WORKERS) } else { (QUICK_TIMEOUT, QUICK_WORKERS) };
+    let workers = workers.min(crate::limits::socket_budget());
     ports::scan(ip, list, timeout, workers, &shared.progress);
     let set_stage = |s: Stage| {
         if let Ok(mut g) = shared.stage.lock() {

@@ -5,12 +5,12 @@
 <h1 align="center">whosonlan</h1>
 
 <p align="center">
-  <b>Who's on my LAN?</b> A fast, tiny Windows tool that finds every device on your network, and tells you what it is.
+  <b>Who's on my LAN?</b> A fast, tiny tool for Windows and macOS that finds every device on your network, and tells you what it is.
 </p>
 
 <p align="center">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg">
-  <img alt="Platform: Windows 10/11" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4.svg">
+  <img alt="Platform: Windows 10/11 and macOS" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20%7C%20macOS-0078d4.svg">
   <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-b7410e.svg">
 </p>
 
@@ -37,13 +37,12 @@ the device probably is.
   title, SSH/FTP/Telnet banners, vendor discovery probes, and a "Likely: ..." guess. Risky services
   (Telnet, Android ADB, FTP) are flagged in red.
 - **One click to the device.** Enter opens its web page, C copies its IP.
-- **Lightweight:** a single ~1.4 MB `.exe`. No installer, no admin rights, no Npcap or other driver, no
+- **Lightweight:** a single small executable. No installer, no admin rights, no Npcap or other driver, no
   runtime, no telemetry.
 
 ## Install
 
-Build it from source with Rust 1.88 or newer and the MSVC toolchain (the Visual Studio Build Tools with the
-Windows SDK):
+Build it from source with [Rust](https://rustup.rs) 1.88 or newer:
 
 ```
 git clone https://github.com/lbsm2017/whosonlan
@@ -51,17 +50,25 @@ cd whosonlan
 cargo build --release
 ```
 
-The program is `target\release\whosonlan.exe`. Copy it anywhere: it is a single file.
+The program is a single file you can copy anywhere:
+
+- **Windows:** `target\release\whosonlan.exe`. Building needs the MSVC toolchain (Visual Studio Build
+  Tools with the Windows SDK).
+- **macOS:** `target/release/whosonlan`. Building needs the Xcode Command Line Tools
+  (`xcode-select --install`).
+
+> **macOS support is new** and has not yet been tested as widely as the Windows version. Please
+> [open an issue](https://github.com/lbsm2017/whosonlan/issues) if something does not work.
 
 ## Usage
 
-Double-click `whosonlan.exe`, or run it in a terminal:
+On Windows, double-click `whosonlan.exe` or run it in a terminal. On macOS, run it in Terminal:
 
 ```
 whosonlan                          # interactive view
 whosonlan --list                   # print the table and exit (for scripts and redirection)
 whosonlan --subnet 192.168.1.0/24  # scan a specific on-link subnet (largest /20)
-whosonlan --iface Ethernet         # pick an adapter by name
+whosonlan --iface Ethernet         # pick an adapter by name ("Wi-Fi", "Ethernet"; on macOS "en0")
 whosonlan --no-web                 # skip the 80/443/8080 check
 whosonlan --no-color               # plain output (NO_COLOR is honoured too)
 ```
@@ -71,8 +78,13 @@ whosonlan --no-color               # plain output (NO_COLOR is honoured too)
 </p>
 
 When the output is redirected, or with `--list` or `--no-color`, whosonlan prints the table instead of
-opening the interactive view. In Windows Terminal you can also Ctrl+click an IP in the printed table to
-open that device's web page.
+opening the interactive view. In terminals that support links (Windows Terminal, iTerm2) you can also
+Ctrl+click or Cmd+click an IP in the printed table to open that device's web page.
+
+**macOS: allow Local Network access.** Since macOS 15, apps need permission to reach devices on your
+network. The first time you run whosonlan, macOS asks whether your terminal app may "find devices on local
+networks": choose **Allow**. If you dismissed the prompt and the scan finds nothing beyond your router,
+enable your terminal under **System Settings > Privacy & Security > Local Network**.
 
 ### Interactive keys
 
@@ -89,18 +101,20 @@ open that device's web page.
 
 ## How it works
 
-| Step | Method |
-|---|---|
-| Adapter | `GetAdaptersAddresses`: the active IPv4 adapter with a default gateway and the lowest metric |
-| Discovery | The OS neighbor cache (instant), plus parallel `SendARP` to every address. Every device on the segment answers ARP, even if it blocks ping. |
-| Hostname | mDNS reverse lookup, then reverse DNS, then a NetBIOS node-status query |
-| Vendor | Embedded IEEE MA-L registry (about 40,000 prefixes) |
-| Web | TCP connect to 80, 443 and 8080. Only a connect: no request is sent. |
+| Step | Windows | macOS |
+|---|---|---|
+| Adapter | `GetAdaptersAddresses`: the adapter with a default gateway and the lowest metric | `getifaddrs` plus the routing table: the interface of the primary default route |
+| Discovery | The neighbor cache (instant), plus parallel `SendARP` to every address | The ARP table (instant), plus an empty UDP datagram to every address, which makes the kernel ARP it; the ARP table is then read as replies arrive |
+| Hostname | mDNS reverse lookup, then reverse DNS, then a NetBIOS node-status query | same |
+| Vendor | Embedded IEEE MA-L registry (about 40,000 prefixes) | same |
+| Web | TCP connect to 80, 443 and 8080. Only a connect: no request is sent. | same |
 
-The pipeline streams. Live devices answer ARP within milliseconds, while each silent address holds a worker
-for the Windows ARP timeout of about 3 seconds. Each device's name lookups and web check therefore start the
-moment it answers, and they finish while the sweep is still waiting on empty addresses. A scan takes about
-as long as the ARP sweep alone, which is the floor without a capture driver and admin rights.
+Every device on the segment answers ARP, even if it blocks ping, and neither method needs admin rights.
+
+The pipeline streams. Live devices answer ARP within milliseconds, while silent addresses take seconds to
+time out. Each device's name lookups and web check therefore start the moment it answers, and they finish
+while the sweep is still waiting on empty addresses. A scan takes about as long as the ARP sweep alone,
+which is the floor without a capture driver and admin rights.
 
 Networks larger than /22 are narrowed to your own /24 unless you pass `--subnet`.
 
@@ -115,7 +129,10 @@ Networks larger than /22 are narrowed to your own /24 unless you pass `--subnet`
   behind another router are out of reach for ARP.
 - **Sleeping devices can be missed.** Battery or power-saving devices may sleep through the sweep: press R
   to rescan, or wake the device.
-- **Windows only.** It is built on the Win32 IP Helper and console APIs.
+- **macOS can list devices that just left.** macOS does not report whether a cached ARP entry is still
+  reachable, so a device that disconnected in the last few minutes can still be listed until its entry
+  expires (up to 20 minutes). Windows checks reachability, so it does not have this problem.
+- **Windows and macOS only.** Linux would need its own adapter and ARP code; contributions are welcome.
 
 ## Security
 
@@ -130,14 +147,17 @@ Every byte received from the network is treated as hostile input:
 - **Investigation is look-only:** a TCP connect scan, one `GET /` per web port (redirects are not followed,
   and the response is capped at 16 KB), passive banner reads, and documented vendor discovery probes. No
   credentials are ever sent, and nothing is written to the device.
-- **Launching:** the browser and clipboard are opened by absolute path (`explorer.exe`, `clip.exe` from the
-  Windows directory) without a shell, with a URL built only from the IP and port numbers.
+- **Launching:** the browser and clipboard are opened by absolute path (`explorer.exe` and `clip.exe` from the
+  Windows directory; `/usr/bin/open` and `/usr/bin/pbcopy` on macOS) without a shell, with a URL built only
+  from the IP and port numbers.
 - **Bounded resources:** the subnet size is capped, worker threads are bounded, and every network wait
   has a timeout or deadline.
 - **Least privilege:** runs as a normal user. No telemetry, no files written, no traffic beyond the local subnet.
-- **Unsafe code:** all `unsafe` is confined to the Win32 FFI modules (`adapter`, `arp`, `console`, `launch`,
-  and two small submodules of `names`), each block with a `SAFETY:` note.
-- **Supply chain:** two dependencies (`windows-sys`, `lexopt`), versions pinned in `Cargo.lock`, checked
+- **Unsafe code:** all `unsafe` is confined to the per-platform OS modules (`adapter`, `arp`, `console`,
+  `launch`, the `sys` parts of `names` and `route`, and the open-files limit), each block with a `SAFETY:`
+  note. The macOS routing-table decoder is safe code with checked access, and is tested against malformed
+  input.
+- **Supply chain:** three dependencies (`lexopt`; `windows-sys` on Windows, `libc` on macOS), versions pinned in `Cargo.lock`, checked
   with `cargo audit` and `cargo deny` (licences, bans, crates.io-only sources). The build script only runs
   the Windows SDK resource compiler to embed the icon: no network, no downloads.
 
@@ -150,6 +170,14 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo audit                                 # known vulnerabilities (RustSec)
 cargo deny check bans licenses sources      # licences, duplicate crates, crates.io only
+```
+
+CI builds, lints and tests every push on Windows and macOS (it never runs a scan). From Windows you can
+also lint the macOS code without a Mac:
+
+```
+rustup target add aarch64-apple-darwin
+cargo clippy --all-targets --target aarch64-apple-darwin -- -D warnings
 ```
 
 The generated assets have their generators in `scripts/`:

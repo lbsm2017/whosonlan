@@ -148,7 +148,7 @@ impl Scan {
                 }
             };
             found(self.me, own_mac);
-            for (ip, mac) in arp::neighbors(&subnet) {
+            for (ip, mac) in arp::neighbors(subnet) {
                 if ip != self.me {
                     found(ip, Some(mac));
                 }
