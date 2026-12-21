@@ -1,0 +1,43 @@
+[package]
+name = "whosonlan"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Who's on my LAN? Fast Windows device finder: IP, hostname, MAC, vendor, web UI, open ports"
+license = "MIT"
+repository = "https://github.com/lbsm2017/whosonlan"
+readme = "README.md"
+keywords = ["lan", "network-scanner", "arp", "iot", "windows"]
+categories = ["command-line-utilities", "network-programming"]
+publish = false
+
+[dependencies]
+lexopt = "0.3.2"
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Console",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+indexing_slicing = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
