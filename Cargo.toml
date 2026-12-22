@@ -3,16 +3,18 @@ name = "whosonlan"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Who's on my LAN? Fast Windows device finder: IP, hostname, MAC, vendor, web UI, open ports"
+description = "Who's on my LAN? Fast device finder for Windows and macOS: IP, hostname, MAC, vendor, web UI, open ports"
 license = "MIT"
 repository = "https://github.com/lbsm2017/whosonlan"
 readme = "README.md"
-keywords = ["lan", "network-scanner", "arp", "iot", "windows"]
+keywords = ["lan", "network-scanner", "arp", "windows", "macos"]
 categories = ["command-line-utilities", "network-programming"]
 publish = false
 
 [dependencies]
 lexopt = "0.3.2"
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
@@ -22,6 +24,9 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = "s"

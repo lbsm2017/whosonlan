@@ -60,7 +60,7 @@ pub fn stream(
     match source {
         Source::Mdns => udp_stream(hosts, bind, &MDNS, budget, cancel, &|ip, n| sink(ip, n, Source::Mdns)),
         Source::NetBios => udp_stream(hosts, bind, &NETBIOS, budget, cancel, &|ip, n| sink(ip, n, Source::NetBios)),
-        Source::Dns => rdns::stream(hosts, budget, cancel, &|ip, n| sink(ip, n, Source::Dns)),
+        Source::Dns => rdns_stream(hosts, budget, cancel, &|ip, n| sink(ip, n, Source::Dns)),
     }
 }
 
@@ -110,7 +110,7 @@ fn udp_stream(
     sink: &(dyn Fn(Ipv4Addr, String) + Sync),
 ) {
     let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(bind, 0)) else { return };
-    if proto.group.is_some() && (!mcast::set_interface(&sock, bind) || sock.set_multicast_ttl_v4(1).is_err()) {
+    if proto.group.is_some() && (!sys::set_multicast_if(&sock, bind) || sock.set_multicast_ttl_v4(1).is_err()) {
         return;
     }
     if sock.set_read_timeout(Some(POLL)).is_err() {
@@ -351,17 +351,72 @@ pub fn tidy(name: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Multicast egress interface (std has no IP_MULTICAST_IF setter).
+// System reverse DNS. The OS lookup blocks, so each one runs on a detached thread and is
+// abandoned when its budget runs out.
 // ---------------------------------------------------------------------------------------------
-mod mcast {
+
+/// Starts one lookup per arriving host and reports the names that come back within `budget`.
+/// Lookups still running after that are abandoned (their late answers are discarded).
+fn rdns_stream(hosts: &Receiver<Ipv4Addr>, budget: Duration, cancel: &AtomicBool, sink: &(dyn Fn(Ipv4Addr, String) + Sync)) {
+    sys::init();
+    let (tx, results) = mpsc::channel();
+    let mut pending: HashMap<Ipv4Addr, Instant> = HashMap::new();
+    let mut open = true;
+    while !cancel.load(Ordering::Relaxed) && (open || !pending.is_empty()) {
+        open = open
+            && take_new(hosts, |ip| {
+                if pending.contains_key(&ip) {
+                    return;
+                }
+                let tx = tx.clone();
+                let spawned = thread::Builder::new().stack_size(64 * 1024).spawn(move || {
+                    if let Some(name) = sys::reverse_lookup(ip) {
+                        let _ = tx.send((ip, name));
+                    }
+                });
+                if spawned.is_ok() {
+                    pending.insert(ip, Instant::now());
+                }
+            });
+        let now = Instant::now();
+        pending.retain(|_, sent| now.duration_since(*sent) < budget);
+        if let Ok((ip, name)) = results.recv_timeout(POLL)
+            && pending.remove(&ip).is_some()
+        {
+            sink(ip, name);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// OS calls: multicast egress interface (std has no IP_MULTICAST_IF setter) and reverse lookup.
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod sys {
     #![allow(unsafe_code)]
 
     use std::net::{Ipv4Addr, UdpSocket};
     use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{IP_MULTICAST_IF, IPPROTO_IP, SOCKET, setsockopt};
+    use std::sync::Once;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, GetNameInfoW, IN_ADDR, IN_ADDR_0, IP_MULTICAST_IF, IPPROTO_IP, NI_NAMEREQD, SOCKADDR, SOCKADDR_IN,
+        SOCKET, WSADATA, WSAStartup, setsockopt,
+    };
+
+    static WSA: Once = Once::new();
+
+    /// Initialises `WinSock` for `GetNameInfoW` (std does this lazily only for its own sockets).
+    pub fn init() {
+        WSA.call_once(|| {
+            let mut data: WSADATA = WSADATA::default();
+            // SAFETY: valid out-pointer; WSAStartup is ref-counted and safe to call alongside std.
+            let _ = unsafe { WSAStartup(0x0202, &raw mut data) };
+        });
+    }
 
     /// Pins outgoing multicast on `sock` to the adapter that owns `ifaddr`.
-    pub fn set_interface(sock: &UdpSocket, ifaddr: Ipv4Addr) -> bool {
+    pub fn set_multicast_if(sock: &UdpSocket, ifaddr: Ipv4Addr) -> bool {
         let Ok(raw) = SOCKET::try_from(sock.as_raw_socket()) else { return false };
         let addr = ifaddr.octets(); // IN_ADDR in network byte order
         // SAFETY: `raw` is the live socket owned by `sock` for the duration of the call, and
@@ -369,61 +424,8 @@ mod mcast {
         let rc = unsafe { setsockopt(raw, IPPROTO_IP, IP_MULTICAST_IF, addr.as_ptr(), 4) };
         rc == 0
     }
-}
 
-// ---------------------------------------------------------------------------------------------
-// System reverse DNS (GetNameInfoW). Blocking API, so each lookup runs on a detached thread and
-// is abandoned at the deadline.
-// ---------------------------------------------------------------------------------------------
-mod rdns {
-    #![allow(unsafe_code)]
-
-    use super::{AtomicBool, Duration, HashMap, Instant, Ipv4Addr, Ordering, POLL, Receiver, mpsc, take_new, thread};
-    use std::sync::Once;
-    use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, GetNameInfoW, IN_ADDR, IN_ADDR_0, NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, WSADATA, WSAStartup,
-    };
-
-    static WSA: Once = Once::new();
-
-    /// Starts one lookup per arriving host and reports the names that come back within `budget`.
-    /// Lookups still running after that are abandoned (their late answers are discarded).
-    pub fn stream(hosts: &Receiver<Ipv4Addr>, budget: Duration, cancel: &AtomicBool, sink: &(dyn Fn(Ipv4Addr, String) + Sync)) {
-        WSA.call_once(|| {
-            let mut data: WSADATA = WSADATA::default();
-            // SAFETY: valid out-pointer; WSAStartup is ref-counted and safe to call alongside std.
-            let _ = unsafe { WSAStartup(0x0202, &raw mut data) };
-        });
-        let (tx, results) = mpsc::channel();
-        let mut pending: HashMap<Ipv4Addr, Instant> = HashMap::new();
-        let mut open = true;
-        while !cancel.load(Ordering::Relaxed) && (open || !pending.is_empty()) {
-            open = open
-                && take_new(hosts, |ip| {
-                    if pending.contains_key(&ip) {
-                        return;
-                    }
-                    let tx = tx.clone();
-                    let spawned = thread::Builder::new().stack_size(64 * 1024).spawn(move || {
-                        if let Some(name) = lookup(ip) {
-                            let _ = tx.send((ip, name));
-                        }
-                    });
-                    if spawned.is_ok() {
-                        pending.insert(ip, Instant::now());
-                    }
-                });
-            let now = Instant::now();
-            pending.retain(|_, sent| now.duration_since(*sent) < budget);
-            if let Ok((ip, name)) = results.recv_timeout(POLL)
-                && pending.remove(&ip).is_some()
-            {
-                sink(ip, name);
-            }
-        }
-    }
-
-    fn lookup(ip: Ipv4Addr) -> Option<String> {
+    pub fn reverse_lookup(ip: Ipv4Addr) -> Option<String> {
         let sin = SOCKADDR_IN {
             sin_family: AF_INET,
             sin_port: 0,
@@ -449,6 +451,58 @@ mod rdns {
         }
         let len = host.iter().position(|&c| c == 0).unwrap_or(host.len());
         let name = String::from_utf16_lossy(host.get(..len)?);
+        (!name.is_empty()).then_some(name)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod sys {
+    #![allow(unsafe_code)]
+
+    use std::ffi::CStr;
+    use std::net::{Ipv4Addr, UdpSocket};
+    use std::os::fd::AsRawFd;
+
+    pub fn init() {}
+
+    /// Pins outgoing multicast on `sock` to the interface that owns `ifaddr`.
+    pub fn set_multicast_if(sock: &UdpSocket, ifaddr: Ipv4Addr) -> bool {
+        let addr = libc::in_addr { s_addr: u32::from_ne_bytes(ifaddr.octets()) };
+        let Ok(len) = libc::socklen_t::try_from(size_of::<libc::in_addr>()) else { return false };
+        // SAFETY: the fd belongs to `sock`, alive for the call; `optval` points to one in_addr.
+        let rc = unsafe {
+            libc::setsockopt(sock.as_raw_fd(), libc::IPPROTO_IP, libc::IP_MULTICAST_IF, (&raw const addr).cast(), len)
+        };
+        rc == 0
+    }
+
+    pub fn reverse_lookup(ip: Ipv4Addr) -> Option<String> {
+        let sin = libc::sockaddr_in {
+            sin_len: u8::try_from(size_of::<libc::sockaddr_in>()).ok()?,
+            sin_family: u8::try_from(libc::AF_INET).ok()?,
+            sin_port: 0,
+            sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(ip.octets()) },
+            sin_zero: [0; 8],
+        };
+        let mut host = [0 as libc::c_char; 1025];
+        // SAFETY: `sin` is a fully initialised sockaddr_in of the stated size; `host` is writable
+        // for its stated length and NUL-terminated by getnameinfo on success; no service buffer.
+        let rc = unsafe {
+            libc::getnameinfo(
+                (&raw const sin).cast::<libc::sockaddr>(),
+                libc::socklen_t::try_from(size_of::<libc::sockaddr_in>()).ok()?,
+                host.as_mut_ptr(),
+                libc::socklen_t::try_from(host.len()).ok()?,
+                std::ptr::null_mut(),
+                0,
+                libc::NI_NAMEREQD,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        // SAFETY: on success the buffer holds a NUL-terminated string.
+        let name = unsafe { CStr::from_ptr(host.as_ptr()) }.to_string_lossy().into_owned();
         (!name.is_empty()).then_some(name)
     }
 }

@@ -4,8 +4,8 @@
 //! No admin rights, no drivers: discovery uses the OS ARP resolver, names come from mDNS,
 //! reverse DNS and `NetBIOS`. Nothing leaves the local subnet and nothing is written to disk.
 
-#[cfg(not(windows))]
-compile_error!("whosonlan uses Win32 IP Helper APIs and builds only on Windows");
+#[cfg(not(any(windows, target_os = "macos")))]
+compile_error!("whosonlan supports Windows and macOS");
 
 mod adapter;
 mod arp;
@@ -16,6 +16,9 @@ mod names;
 mod oui;
 mod ports;
 mod probe;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only its tests run elsewhere
+mod route;
 mod scan;
 mod table;
 mod tui;
@@ -36,7 +39,7 @@ USAGE:
 
 OPTIONS:
     -s, --subnet <CIDR>   Scan this on-link subnet, e.g. 192.168.1.0/24 (largest: /20)
-    -i, --iface <NAME>    Use this network adapter (name or part of it, e.g. \"Wi-Fi\")
+    -i, --iface <NAME>    Use this network adapter (name or part of it, e.g. \"Wi-Fi\" or \"en0\")
     -l, --list            Print the table and exit (no interactive view)
         --no-web          Skip the web port check (80/443/8080)
         --no-color        Plain output (also honours the NO_COLOR variable)
@@ -117,6 +120,7 @@ fn run() -> Result<Outcome, String> {
     let Some(opts) = parse_args().map_err(|e| format!("{e}\n\n{USAGE}"))? else {
         return Ok(Outcome::Nothing);
     };
+    limits::raise();
     let vt = console::enable_vt();
     let tty = io::stdout().is_terminal() && io::stdin().is_terminal();
     let color = opts.color && vt && io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
@@ -216,4 +220,51 @@ fn no_iface(ifaces: &[adapter::Iface], wanted: Option<&str>) -> String {
         }
     }
     msg
+}
+
+/// Open-socket budget. Windows has no small per-process limit; macOS starts processes with a soft
+/// limit of 256 open files, which a full port scan (hundreds of concurrent connects) would exceed,
+/// so the soft limit is raised to the hard limit (no privileges needed) and scans stay within it.
+pub mod limits {
+    /// Sockets kept free for everything else running at the same time (names, web checks, UI).
+    #[cfg(target_os = "macos")]
+    const RESERVE: usize = 192;
+
+    #[cfg(windows)]
+    pub fn raise() {}
+
+    #[cfg(windows)]
+    #[must_use]
+    pub fn socket_budget() -> usize {
+        usize::MAX
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
+    pub fn raise() {
+        let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: valid out-pointer to one rlimit.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut r) } != 0 {
+            return;
+        }
+        // macOS rejects RLIM_INFINITY for open files; OPEN_MAX (10240) is the usable ceiling.
+        let want = r.rlim_max.min(10_240);
+        if want > r.rlim_cur {
+            r.rlim_cur = want;
+            // SAFETY: valid pointer to an initialised rlimit; failure leaves the old limit.
+            let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const r) };
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub fn socket_budget() -> usize {
+        let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: valid out-pointer to one rlimit.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut r) } != 0 {
+            return 32;
+        }
+        usize::try_from(r.rlim_cur).unwrap_or(usize::MAX).saturating_sub(RESERVE).max(32)
+    }
 }
